@@ -122,14 +122,18 @@ theta_psll <- function(X, beta,
     stop("The number of columns in X must equal length(beta).")
   }
   
+  if (any(!is.finite(X)) || any(!is.finite(beta))) {
+    stop("X and beta must contain finite values.")
+  }
+  
   # Linear predictor
   eta <- drop(X %*% beta)
   
   # Link function
-  if (model == "poisson") {
-    theta <- exp(eta)
-  } else {
+  if (model %in% c("nbinom", "geometric")) {
     theta <- plogis(eta)
+  } else {
+    theta <- exp(eta)
   }
   
   theta
