@@ -203,12 +203,12 @@ nll_psll <- function(par, t, delta, X, model,
   beta <- par[seq_len(p)]
   
   # Extract positive distributional parameters
-  mu <- par[p + 1]
-  sigma <- par[p + 2]
+  mu <- exp(par[p + 1])
+  sigma <- exp(par[p + 2])
   
   # Estimate k freely for the negative binomial model
   if (model == "nbinom") {
-    k <- par[p + 3]
+    k <- exp(par[p + 3])
   } else {
     k <- 1
   }
@@ -246,9 +246,7 @@ nll_psll <- function(par, t, delta, X, model,
   -ll
 }
 
-
 # --- Power series log-logistic model estimation -------------
-
 fit_psll <- function(t, delta, X,
                      model = c("bernoulli", "binomial",
                                "poisson", "nbinom", "geometric"),
@@ -257,17 +255,22 @@ fit_psll <- function(t, delta, X,
                      sigma_start = 5,
                      k_start = 1,
                      n = 1,
-                     method = "L-BFGS-B",
-                     hessian = TRUE) {
+                     method = "BFGS",
+                     hessian = TRUE,
+                     control = list(maxit = 10000)) {
   
   model <- match.arg(model)
   
   X <- as.matrix(X)
   
   # Check data
-  if (!is.numeric(t) || length(t) != length(delta) ||
+  if (length(t) != length(delta) ||
       nrow(X) != length(t)) {
     stop("Incompatible dimensions among t, delta and X.")
+  }
+  
+  if (ncol(X) == 0) {
+    stop("X must contain at least one column.")
   }
   
   if (any(!is.finite(t)) || any(t <= 0)) {
@@ -282,22 +285,12 @@ fit_psll <- function(t, delta, X,
     stop("X must contain finite values.")
   }
   
-  # Regression parameter names
-  p <- ncol(X)
-  
-  if (is.null(colnames(X))) {
-    beta_names <- paste0("b", seq_len(p) - 1)
-  } else {
-    beta_names <- make.unique(
-      paste0("b", seq_len(p) - 1, "_", make.names(colnames(X)))
-    )
-  }
-  
+  # Starting values
   if (is.null(beta_start)) {
-    beta_start <- rep(0, p)
+    beta_start <- rep(0, ncol(X))
   }
   
-  if (length(beta_start) != p ||
+  if (length(beta_start) != ncol(X) ||
       any(!is.finite(beta_start))) {
     stop("Invalid beta_start.")
   }
@@ -315,25 +308,28 @@ fit_psll <- function(t, delta, X,
     stop("k_start must be a positive finite scalar.")
   }
   
+  # Parameter names
+  p <- ncol(X)
+  
+  if (is.null(colnames(X))) {
+    beta_names <- paste0("b", 0:(p - 1))
+  } else {
+    beta_names <- make.unique(
+      paste0("b", 0:(p - 1), "_",
+             make.names(colnames(X)))
+    )
+  }
+  
   # Initial parameter vector
   par_start <- c(
     setNames(beta_start, beta_names),
-    mu = mu_start,
-    sigma = sigma_start
+    mu = log(mu_start),
+    sigma = log(sigma_start)
   )
   
+  # Add k for the negative binomial model
   if (model == "nbinom") {
-    par_start <- c(par_start, k = k_start)
-  }
-  
-  # Parameter bounds
-  lower <- rep(-Inf, length(par_start))
-  upper <- rep(Inf, length(par_start))
-  
-  lower[match(c("mu", "sigma"), names(par_start))] <- .Machine$double.eps
-  
-  if (model == "nbinom") {
-    lower[match("k", names(par_start))] <- .Machine$double.eps
+    par_start <- c(par_start, k = log(k_start))
   }
   
   # Maximum likelihood estimation
@@ -346,18 +342,17 @@ fit_psll <- function(t, delta, X,
     model = model,
     n = n,
     method = method,
-    lower = lower,
-    upper = upper,
+    control = control,
     hessian = hessian
   )
   
   # Extract estimates
   beta_hat <- opt$par[beta_names]
-  mu_hat <- unname(opt$par["mu"])
-  sigma_hat <- unname(opt$par["sigma"])
+  mu_hat <- exp(opt$par["mu"])
+  sigma_hat <- exp(opt$par["sigma"])
   
   if (model == "nbinom") {
-    k_hat <- unname(opt$par["k"])
+    k_hat <- exp(opt$par["k"])
   } else {
     k_hat <- NULL
   }
@@ -381,8 +376,11 @@ fit_psll <- function(t, delta, X,
   if (hessian && opt$convergence == 0) {
     
     eig <- tryCatch(
-      eigen(opt$hessian, symmetric = TRUE,
-            only.values = TRUE)$values,
+      eigen(
+        opt$hessian,
+        symmetric = TRUE,
+        only.values = TRUE
+      )$values,
       error = function(e) NA_real_
     )
     
@@ -409,15 +407,39 @@ fit_psll <- function(t, delta, X,
     }
   }
   
-  # Standard errors on the original parameter scale
-  standard_errors <- se_par
+  # Delta method for transformed parameters
+  se_beta <- se_par[beta_names]
+  
+  se_mu <- mu_hat * se_par["mu"]
+  se_sigma <- sigma_hat * se_par["sigma"]
+  
+  if (model == "nbinom") {
+    se_k <- k_hat * se_par["k"]
+  } else {
+    se_k <- NULL
+  }
   
   # Information criteria
   AIC <- -2 * loglik + 2 * npar
   BIC <- -2 * loglik + log(length(t)) * npar
   
   # Parameter estimates
-  estimates <- opt$par
+  estimates <- c(
+    beta_hat,
+    mu = mu_hat,
+    sigma = sigma_hat
+  )
+  
+  standard_errors <- c(
+    se_beta,
+    mu = se_mu,
+    sigma = se_sigma
+  )
+  
+  if (model == "nbinom") {
+    estimates <- c(estimates, k = k_hat)
+    standard_errors <- c(standard_errors, k = se_k)
+  }
   
   # Return results
   result <- list(
@@ -425,9 +447,9 @@ fit_psll <- function(t, delta, X,
     estimates = estimates,
     standard_errors = standard_errors,
     beta = beta_hat,
-    mu = mu_hat,
-    sigma = sigma_hat,
-    k = k_hat,
+    mu = unname(mu_hat),
+    sigma = unname(sigma_hat),
+    k = if (is.null(k_hat)) NULL else unname(k_hat),
     logLik = loglik,
     AIC = AIC,
     BIC = BIC,
