@@ -189,3 +189,256 @@ lpsll <- function(t, delta, X, beta, mu, sigma,
   
   loglik
 }
+
+# --- Negative log-likelihood function -----------------------
+nll_psll <- function(par, t, delta, X, model,
+                     n = 1) {
+  
+  model <- match.arg(model, c("bernoulli", "binomial", "poisson",
+                              "nbinom", "geometric"))
+  
+  p <- ncol(as.matrix(X))
+  
+  # Extract regression parameters
+  beta <- par[seq_len(p)]
+  
+  # Extract positive distributional parameters
+  mu <- par[p + 1]
+  sigma <- par[p + 2]
+  
+  # Estimate k freely for the negative binomial model
+  if (model == "nbinom") {
+    k <- par[p + 3]
+  } else {
+    k <- 1
+  }
+  
+  # Parameter validity
+  if (any(!is.finite(par)) || !is.finite(mu) || !is.finite(sigma) ||
+      mu <= 0 || sigma <= 0) {
+    return(1e100)
+  }
+  
+  if (model == "nbinom" && (!is.finite(k) || k <= 0)) {
+    return(1e100)
+  }
+  
+  # Evaluate log-likelihood
+  ll <- tryCatch(
+    lpsll(
+      t = t,
+      delta = delta,
+      X = X,
+      beta = beta,
+      mu = mu,
+      sigma = sigma,
+      model = model,
+      n = n,
+      k = k
+    ),
+    error = function(e) NA_real_
+  )
+  
+  if (length(ll) != 1 || !is.finite(ll)) {
+    return(1e100)
+  }
+  
+  -ll
+}
+
+
+# --- Power series log-logistic model estimation -------------
+
+fit_psll <- function(t, delta, X,
+                     model = c("bernoulli", "binomial",
+                               "poisson", "nbinom", "geometric"),
+                     beta_start = NULL,
+                     mu_start = 1,
+                     sigma_start = 5,
+                     k_start = 1,
+                     n = 1,
+                     method = "L-BFGS-B",
+                     hessian = TRUE) {
+  
+  model <- match.arg(model)
+  
+  X <- as.matrix(X)
+  
+  # Check data
+  if (!is.numeric(t) || length(t) != length(delta) ||
+      nrow(X) != length(t)) {
+    stop("Incompatible dimensions among t, delta and X.")
+  }
+  
+  if (any(!is.finite(t)) || any(t <= 0)) {
+    stop("t must be positive and finite.")
+  }
+  
+  if (anyNA(delta) || any(!delta %in% c(0, 1))) {
+    stop("delta must contain only 0 and 1.")
+  }
+  
+  if (any(!is.finite(X))) {
+    stop("X must contain finite values.")
+  }
+  
+  # Regression parameter names
+  p <- ncol(X)
+  
+  if (is.null(colnames(X))) {
+    beta_names <- paste0("b", seq_len(p) - 1)
+  } else {
+    beta_names <- make.unique(
+      paste0("b", seq_len(p) - 1, "_", make.names(colnames(X)))
+    )
+  }
+  
+  if (is.null(beta_start)) {
+    beta_start <- rep(0, p)
+  }
+  
+  if (length(beta_start) != p ||
+      any(!is.finite(beta_start))) {
+    stop("Invalid beta_start.")
+  }
+  
+  if (length(mu_start) != 1 || !is.finite(mu_start) ||
+      mu_start <= 0 ||
+      length(sigma_start) != 1 || !is.finite(sigma_start) ||
+      sigma_start <= 0) {
+    stop("mu_start and sigma_start must be positive finite scalars.")
+  }
+  
+  if (model == "nbinom" &&
+      (length(k_start) != 1 || !is.finite(k_start) ||
+       k_start <= 0)) {
+    stop("k_start must be a positive finite scalar.")
+  }
+  
+  # Initial parameter vector
+  par_start <- c(
+    setNames(beta_start, beta_names),
+    mu = mu_start,
+    sigma = sigma_start
+  )
+  
+  if (model == "nbinom") {
+    par_start <- c(par_start, k = k_start)
+  }
+  
+  # Parameter bounds
+  lower <- rep(-Inf, length(par_start))
+  upper <- rep(Inf, length(par_start))
+  
+  lower[match(c("mu", "sigma"), names(par_start))] <- .Machine$double.eps
+  
+  if (model == "nbinom") {
+    lower[match("k", names(par_start))] <- .Machine$double.eps
+  }
+  
+  # Maximum likelihood estimation
+  opt <- stats::optim(
+    par = par_start,
+    fn = nll_psll,
+    t = t,
+    delta = delta,
+    X = X,
+    model = model,
+    n = n,
+    method = method,
+    lower = lower,
+    upper = upper,
+    hessian = hessian
+  )
+  
+  # Extract estimates
+  beta_hat <- opt$par[beta_names]
+  mu_hat <- unname(opt$par["mu"])
+  sigma_hat <- unname(opt$par["sigma"])
+  
+  if (model == "nbinom") {
+    k_hat <- unname(opt$par["k"])
+  } else {
+    k_hat <- NULL
+  }
+  
+  # Number of estimated parameters
+  npar <- length(opt$par)
+  
+  # Log-likelihood
+  loglik <- -opt$value
+  
+  # Covariance matrix and standard errors
+  vcov_par <- matrix(
+    NA_real_,
+    nrow = npar,
+    ncol = npar,
+    dimnames = list(names(opt$par), names(opt$par))
+  )
+  
+  se_par <- setNames(rep(NA_real_, npar), names(opt$par))
+  
+  if (hessian && opt$convergence == 0) {
+    
+    eig <- tryCatch(
+      eigen(opt$hessian, symmetric = TRUE,
+            only.values = TRUE)$values,
+      error = function(e) NA_real_
+    )
+    
+    if (all(is.finite(eig)) && all(eig > 0)) {
+      
+      vcov_par <- tryCatch(
+        solve(opt$hessian),
+        error = function(e) {
+          matrix(
+            NA_real_,
+            npar,
+            npar,
+            dimnames = list(names(opt$par), names(opt$par))
+          )
+        }
+      )
+      
+      if (all(is.finite(vcov_par))) {
+        se_par <- setNames(
+          sqrt(pmax(diag(vcov_par), 0)),
+          names(opt$par)
+        )
+      }
+    }
+  }
+  
+  # Standard errors on the original parameter scale
+  standard_errors <- se_par
+  
+  # Information criteria
+  AIC <- -2 * loglik + 2 * npar
+  BIC <- -2 * loglik + log(length(t)) * npar
+  
+  # Parameter estimates
+  estimates <- opt$par
+  
+  # Return results
+  result <- list(
+    model = model,
+    estimates = estimates,
+    standard_errors = standard_errors,
+    beta = beta_hat,
+    mu = mu_hat,
+    sigma = sigma_hat,
+    k = k_hat,
+    logLik = loglik,
+    AIC = AIC,
+    BIC = BIC,
+    npar = npar,
+    vcov = vcov_par,
+    optim = opt,
+    convergence = opt$convergence,
+    message = opt$message
+  )
+  
+  class(result) <- "fit_psll"
+  
+  result
+}
